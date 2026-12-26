@@ -28,7 +28,7 @@ export interface ExperienceEntry {
   technologies: string[];
 }
 
-export const RESUME_URL = '/assets/aistudio/Abhishek_Yadav_Resume_cccc49a4.pdf';
+export const RESUME_URL = '/assets/aistudio/Abhishek_Yadav_-_Resume_5bf84f65.pdf';
 export const GITHUB_URL = 'https://github.com/abhi180105';
 export const LINKEDIN_URL = 'https://www.linkedin.com/in/abhishek-yadav-207789292/';
 export const EMAIL_ADDRESS = 'yabhi1662@gmail.com';
