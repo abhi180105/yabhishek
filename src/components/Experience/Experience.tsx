@@ -517,8 +517,23 @@ export function Experience({
     let lastDeformedAttr: string | null = null;
     const raycaster = new THREE.Raycaster();
     const pointerNDC = new THREE.Vector2();
+    let paintActive = false;
+    const paintNDC = new THREE.Vector2();
+
+    const updatePaintNDCFromClient = (clientX: number, clientY: number) => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      paintNDC.set(
+        ((clientX - rect.left) / rect.width) * 2 - 1,
+        -((clientY - rect.top) / rect.height) * 2 + 1
+      );
+      paintActive = true;
+    };
 
     const onPointerMove = (e: PointerEvent) => {
+      if (e.pointerType !== 'touch') {
+        updatePaintNDCFromClient(e.clientX, e.clientY);
+      }
       if (isCompact) return; // avoid spurious hover shifts on touch devices
       const nextPX = (e.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
       const nextPY = -((e.clientY / Math.max(1, window.innerHeight)) * 2 - 1);
@@ -617,8 +632,20 @@ export function Experience({
 
     const onPointerLeave = () => {
       pointerActive = false;
+      paintActive = false;
       lastHoveredLetter = null;
       renderer.domElement.style.cursor = 'default';
+    };
+
+    const onTouchPaint = (e: TouchEvent) => {
+      const t = e.touches[0];
+      if (t) {
+        updatePaintNDCFromClient(t.clientX, t.clientY);
+      }
+    };
+
+    const onTouchPaintEnd = () => {
+      paintActive = false;
     };
 
     const onWindowPointerDown = (e: PointerEvent) => {
@@ -732,6 +759,10 @@ export function Experience({
 
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     window.addEventListener('pointerdown', onWindowPointerDown);
+    window.addEventListener('touchstart', onTouchPaint, { passive: true });
+    window.addEventListener('touchmove', onTouchPaint, { passive: true });
+    window.addEventListener('touchend', onTouchPaintEnd, { passive: true });
+    window.addEventListener('touchcancel', onTouchPaintEnd, { passive: true });
     window.addEventListener('blur', onPointerLeave);
     document.addEventListener('pointerleave', onPointerLeave);
     renderer.domElement.addEventListener('webglcontextlost', onContextLost);
@@ -1215,8 +1246,8 @@ export function Experience({
 
       if (portraitArt.group.visible) {
         let activeRay: THREE.Ray | null = null;
-        if (pointerActive && !isCompact && !rm) {
-          raycaster.setFromCamera(pointerNDC, camera);
+        if (paintActive && !rm) {
+          raycaster.setFromCamera(paintNDC, camera);
           activeRay = raycaster.ray;
         }
         portraitArt.setHoveredContact(
@@ -1308,6 +1339,10 @@ export function Experience({
       window.removeEventListener('resize', onResize);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerdown', onWindowPointerDown);
+      window.removeEventListener('touchstart', onTouchPaint);
+      window.removeEventListener('touchmove', onTouchPaint);
+      window.removeEventListener('touchend', onTouchPaintEnd);
+      window.removeEventListener('touchcancel', onTouchPaintEnd);
       window.removeEventListener('blur', onPointerLeave);
       document.removeEventListener('pointerleave', onPointerLeave);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);

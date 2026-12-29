@@ -1,11 +1,16 @@
 import * as THREE from 'three';
+import { computeBustAnatomicalDepth } from '../../../utils/exhibitionMath';
 import {
-  PORTRAIT_SPRING_PARAMS,
-  computeBustAnatomicalDepth,
-  computeOrganicSpringCoeffs,
-  computePixelCursorForce,
-  stepSpring,
-} from '../../../utils/exhibitionMath';
+  computePinOrganicWarp,
+  createAmbientBrushField,
+  evaluateAmbientBrushMix,
+  stepAmbientBrushField,
+} from '../../../utils/ambientBrush';
+import {
+  createCursorBrushTrail,
+  evaluateCursorBrushMix,
+  stepCursorBrushTrail,
+} from '../../../utils/cursorBrushTrail';
 import { createGlowHaloTexture, createSocialGlyphTexture } from '../textures';
 import { PERSONAL, type ContactLink } from '../../../data/personal';
 
@@ -34,17 +39,13 @@ export interface PortraitArtworkHandle {
 
 const PORTRAIT_URL = PERSONAL.portraitPath;
 
-// Pre-allocated math helpers for zero-GC per-frame physics & ray transformations
-const _invHolderMatrix = new THREE.Matrix4();
-const _localRay = new THREE.Ray();
-const _localHit = new THREE.Vector3();
-const _frontPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), -0.32);
+// Pre-allocated math helpers for zero-GC per-frame updates & silhouette raycast
 const _dummyPos = new THREE.Vector3();
 const _dummyQuat = new THREE.Quaternion();
-const _dummyEuler = new THREE.Euler();
 const _dummyScale = new THREE.Vector3(1, 1, 1);
 const _dummyMatrix = new THREE.Matrix4();
 const _tmpColor = new THREE.Color();
+const _localHit = new THREE.Vector3();
 
 /**
  * 2-pass Chamfer Euclidean distance transform returning 0..1 normalized edge distance.
@@ -416,46 +417,46 @@ export function createPortraitArtwork(isCompactDevice: boolean): PortraitArtwork
   bustMeshHolder.name = 'SculptedBustMeshHolder';
   bustPivot.add(bustMeshHolder);
 
-  // Per-block physics state arrays (populated once image loads)
+  // Per-pin rest geometry, colour targets & pre-baked organic brush warp/grain
   let blockCount = 0;
   let restX = new Float32Array(0);
   let restY = new Float32Array(0);
   let restZ = new Float32Array(0);
-  let dispX = new Float32Array(0);
-  let dispY = new Float32Array(0);
-  let dispZ = new Float32Array(0);
-  let velX = new Float32Array(0);
-  let velY = new Float32Array(0);
-  let velZ = new Float32Array(0);
-  let tiltX = new Float32Array(0);
-  let tiltY = new Float32Array(0);
-  let tiltVelX = new Float32Array(0);
-  let tiltVelY = new Float32Array(0);
+  let monoR = new Float32Array(0);
+  let monoG = new Float32Array(0);
+  let monoB = new Float32Array(0);
+  let origR = new Float32Array(0);
+  let origG = new Float32Array(0);
+  let origB = new Float32Array(0);
+  let warpedU = new Float32Array(0);
+  let warpedV = new Float32Array(0);
+  let pinGrain = new Float32Array(0);
+  let wasColored = new Uint8Array(0);
   let introRandZ = new Float32Array(0);
-  let pinStiffFactor = new Float32Array(0);
-  let pinDampFactor = new Float32Array(0);
 
   let voxelMesh: THREE.InstancedMesh | null = null;
   let bustCoreMesh: THREE.Mesh | null = null;
-  let bustBackMesh: THREE.Mesh | null = null;
   let blockGeoRef: THREE.BufferGeometry | null = null;
   let coreGeoRef: THREE.BufferGeometry | null = null;
-  let backGeoRef: THREE.BufferGeometry | null = null;
 
   let assembleAmount = 1;
   let lastAssembleRendered = -1;
   let isContactMode = false;
   let hoveredContactId: ContactLink['id'] | null = null;
-  let matricesDirty = true;
-  let deformedFlag = false;
 
-  let hasPrevLocalHit = false;
-  let prevHitX = 0;
-  let prevHitY = 0;
-  let smoothSwipeX = 0;
-  let smoothSwipeY = 0;
-
+  // Continuous ambient brush-stroke & interactive cursor/touch paintbrush trail state
+  const ambientField = createAmbientBrushField();
+  const cursorTrail = createCursorBrushTrail();
   const raycasterProxy = new THREE.Raycaster();
+  let bustWorldWidth = 2.65;
+  let bustWorldHeight = 3.44;
+  const bustBaseY = 0.88;
+  const reducedMotion =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let ambientStartMs = 0;
+
   const buildBustFromImage = (img: HTMLImageElement) => {
     const imgAspect = img.naturalWidth / Math.max(1, img.naturalHeight);
 
@@ -497,7 +498,9 @@ export function createPortraitArtwork(isCompactDevice: boolean): PortraitArtwork
 
     const worldHeight = isCompactDevice ? 3.12 : 3.44;
     const worldWidth = worldHeight * imgAspect;
-    const baseY = 0.88; // seated squarely into the museum plinth collar
+    bustWorldHeight = worldHeight;
+    bustWorldWidth = worldWidth;
+    const baseY = bustBaseY; // seated squarely into the museum plinth collar
     const depthScale = isCompactDevice ? 0.96 : 1.08;
 
     const cellW = worldWidth / cols;
@@ -515,23 +518,21 @@ export function createPortraitArtwork(isCompactDevice: boolean): PortraitArtwork
     restX = new Float32Array(blockCount);
     restY = new Float32Array(blockCount);
     restZ = new Float32Array(blockCount);
-    dispX = new Float32Array(blockCount);
-    dispY = new Float32Array(blockCount);
-    dispZ = new Float32Array(blockCount);
-    velX = new Float32Array(blockCount);
-    velY = new Float32Array(blockCount);
-    velZ = new Float32Array(blockCount);
-    tiltX = new Float32Array(blockCount);
-    tiltY = new Float32Array(blockCount);
-    tiltVelX = new Float32Array(blockCount);
-    tiltVelY = new Float32Array(blockCount);
+    monoR = new Float32Array(blockCount);
+    monoG = new Float32Array(blockCount);
+    monoB = new Float32Array(blockCount);
+    origR = new Float32Array(blockCount);
+    origG = new Float32Array(blockCount);
+    origB = new Float32Array(blockCount);
+    warpedU = new Float32Array(blockCount);
+    warpedV = new Float32Array(blockCount);
+    pinGrain = new Float32Array(blockCount);
+    wasColored = new Uint8Array(blockCount);
     introRandZ = new Float32Array(blockCount);
-    pinStiffFactor = new Float32Array(blockCount);
-    pinDampFactor = new Float32Array(blockCount);
 
-    // Solid sculpted dark-graphite core shell sitting recessed behind the pixel blocks
+    // Hollow sculpted dark-graphite relief shell sitting recessed behind the pixel pins
+    // (no rear protruding shell so the portrait stays cleanly hollow from the back).
     const corePos = new Float32Array(cols * rows * 3);
-    const backPos = new Float32Array(cols * rows * 3);
     for (let y = 0; y < rows; y++) {
       const v = 1 - y / Math.max(1, rows - 1);
       for (let x = 0; x < cols; x++) {
@@ -547,15 +548,10 @@ export function createPortraitArtwork(isCompactDevice: boolean): PortraitArtwork
         corePos[fi] = wx;
         corePos[fi + 1] = wy;
         corePos[fi + 2] = d.frontZ * depthScale + torsoSweep - tileD * 0.42;
-
-        backPos[fi] = wx;
-        backPos[fi + 1] = wy;
-        backPos[fi + 2] = -d.backZ * depthScale + torsoSweep - 0.04;
       }
     }
 
     const coreIndices: number[] = [];
-    const backIndices: number[] = [];
     const insideQuad = (x: number, y: number) =>
       x >= 0 &&
       y >= 0 &&
@@ -574,7 +570,6 @@ export function createPortraitArtwork(isCompactDevice: boolean): PortraitArtwork
         const d = c + 1;
         if (insideQuad(x, y)) {
           coreIndices.push(a, c, b, b, c, d);
-          backIndices.push(a, b, c, b, d, c);
         }
       }
     }
@@ -585,44 +580,22 @@ export function createPortraitArtwork(isCompactDevice: boolean): PortraitArtwork
     cGeo.computeVertexNormals();
     cGeo.computeBoundingSphere();
 
-    const bGeo = new THREE.BufferGeometry();
-    bGeo.setAttribute('position', new THREE.BufferAttribute(backPos, 3));
-    bGeo.setIndex(backIndices);
-    bGeo.computeVertexNormals();
-    bGeo.computeBoundingSphere();
-
     const coreMat = new THREE.MeshStandardMaterial({
       color: 0x101010,
       roughness: 0.88,
       metalness: 0.14,
       envMapIntensity: 0.28,
-      side: THREE.FrontSide,
+      side: THREE.DoubleSide,
     });
-    const backMat = new THREE.MeshPhysicalMaterial({
-      color: 0x262624,
-      roughness: 0.48,
-      metalness: 0.44,
-      clearcoat: 0.08,
-      clearcoatRoughness: 0.52,
-      envMapIntensity: 0.85,
-      side: THREE.FrontSide,
-    });
-    disposableMat.push(coreMat, backMat);
+    disposableMat.push(coreMat);
 
     coreGeoRef = cGeo;
-    backGeoRef = bGeo;
 
     bustCoreMesh = new THREE.Mesh(cGeo, coreMat);
     bustCoreMesh.name = 'AbhishekSculptedCore';
     bustCoreMesh.castShadow = true;
     bustCoreMesh.receiveShadow = true;
     bustMeshHolder.add(bustCoreMesh);
-
-    bustBackMesh = new THREE.Mesh(bGeo, backMat);
-    bustBackMesh.name = 'AbhishekSculptedBustBack';
-    bustBackMesh.castShadow = true;
-    bustBackMesh.receiveShadow = true;
-    bustMeshHolder.add(bustBackMesh);
 
     // Physical beveled InstancedMesh circular pixel pins
     const { normalTex, roughTex } = buildCircularPinMaps(8);
@@ -679,31 +652,40 @@ export function createPortraitArtwork(isCompactDevice: boolean): PortraitArtwork
       restY[k] = wy;
       restZ[k] = surfaceZ - tileD * 0.42;
 
-      // Deterministic pseudo-random scatter for initial assembly glide
+      const warp = computePinOrganicWarp(u, v);
+      warpedU[k] = u + warp.warpX;
+      warpedV[k] = v + warp.warpY;
+      pinGrain[k] = warp.grain;
+
+      // Deterministic pseudo-random scatter for initial assembly glide only
       const hash = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
       const fracHash = hash - Math.floor(hash);
       introRandZ[k] = (fracHash - 0.3) * 0.9;
-      // Smooth spatial wave elasticity field so neighboring pins rebound together organically
-      const wave01 = 0.5 + 0.5 * Math.sin((u - 0.5) * 6.5 + (v - 0.5) * 4.5) * Math.cos((v - 0.5) * 5.0);
-      const springFactors = computeOrganicSpringCoeffs(wave01);
-      pinStiffFactor[k] = springFactors.stiffnessFactor;
-      pinDampFactor[k] = springFactors.dampingFactor;
 
-      // Gently lifted alabaster/obsidian curve compensates for dark recessed gaps between circles
+      // Pure neutral black-and-white starting curve preserving facial lighting & sharpness
       const sCurve = Math.max(0, Math.min(1, (l - 0.05) / 0.9));
       const contrast = sCurve < 0.5
         ? 2 * sCurve * sCurve
         : 1 - Math.pow(-2 * sCurve + 2, 2) / 2;
-      const baseTone = 0.055 + contrast * 0.78;
-      const warmShift = contrast * 0.016;
+      const baseTone = Math.min(1, 0.055 + contrast * 0.78);
 
-      const sr = Math.min(1, baseTone + warmShift);
-      const sg = Math.min(1, baseTone + warmShift * 0.52);
-      const sb = Math.min(1, Math.max(0, baseTone - warmShift * 0.32));
+      const mr = baseTone;
+      const mg = baseTone;
+      const mb = baseTone;
 
-      const avgSrc = (pixels[p] + pixels[p + 1] + pixels[p + 2]) / (3 * 255);
-      const tintMix = 0.94 + Math.min(0.06, avgSrc * 0.06);
-      _tmpColor.setRGB(sr * tintMix, sg * tintMix, sb * tintMix, THREE.SRGBColorSpace);
+      const or = pixels[p] / 255;
+      const og = pixels[p + 1] / 255;
+      const ob = pixels[p + 2] / 255;
+
+      monoR[k] = mr;
+      monoG[k] = mg;
+      monoB[k] = mb;
+      origR[k] = or;
+      origG[k] = og;
+      origB[k] = ob;
+
+      // Always open in pure neutral black & white (also calm final state for reduced motion)
+      _tmpColor.setRGB(mr, mg, mb, THREE.SRGBColorSpace);
       voxelMesh.setColorAt(k, _tmpColor);
 
       _dummyPos.set(restX[k], restY[k], restZ[k]);
@@ -718,7 +700,8 @@ export function createPortraitArtwork(isCompactDevice: boolean): PortraitArtwork
     voxelMesh.computeBoundingSphere();
 
     bustMeshHolder.add(voxelMesh);
-    matricesDirty = true;
+    lastAssembleRendered = -1;
+    ambientStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
   };
 
   const img = new Image();
@@ -748,7 +731,7 @@ export function createPortraitArtwork(isCompactDevice: boolean): PortraitArtwork
     setHoveredContact: (id: ContactLink['id'] | null) => {
       hoveredContactId = id;
     },
-    isDeformed: () => deformedFlag,
+    isDeformed: () => false,
     update: (
       elapsed: number,
       pointerX: number,
@@ -756,7 +739,7 @@ export function createPortraitArtwork(isCompactDevice: boolean): PortraitArtwork
       dt = 0.016,
       pointerRay: THREE.Ray | null = null
     ) => {
-      const clampedDt = Math.min(0.05, Math.max(0.001, dt));
+      void dt;
       const eased = assembleAmount * assembleAmount * (3 - 2 * assembleAmount);
       bustMeshHolder.position.y = (1 - eased) * -0.45;
       bustMeshHolder.scale.setScalar(0.94 + eased * 0.06);
@@ -813,193 +796,107 @@ export function createPortraitArtwork(isCompactDevice: boolean): PortraitArtwork
         mailAccent.rotation.z = -0.18 + Math.sin(elapsed * 0.72) * 0.06;
       }
 
-      // Physical spring deformation on pixel blocks when cursor hovers over bust
+      // Zero deformation: pins remain rigidly seated on the sculpted bust.
+      // Progressive choreographed paint-brush colour reveal strictly inside portrait pins.
       if (voxelMesh && blockCount > 0) {
-        let hitActive = false;
-        let hitX = 0;
-        let hitY = 0;
-        let hitZ = 0.28;
+        const assembleChanged = Math.abs(eased - lastAssembleRendered) > 0.0005;
+        if (assembleChanged) {
+          const scatterScale = (1 - eased) * 1.1;
+          _dummyQuat.identity();
+          _dummyScale.setScalar(1);
+          for (let k = 0; k < blockCount; k++) {
+            _dummyPos.set(restX[k], restY[k], restZ[k] + introRandZ[k] * scatterScale);
+            _dummyMatrix.compose(_dummyPos, _dummyQuat, _dummyScale);
+            voxelMesh.setMatrixAt(k, _dummyMatrix);
+          }
+          voxelMesh.instanceMatrix.needsUpdate = true;
+          lastAssembleRendered = eased;
+        }
 
-        if (pointerRay && !isCompactDevice) {
-          bustMeshHolder.updateWorldMatrix(true, false);
-          let hitFound = false;
+        if (!reducedMotion) {
+          const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          const tSec = Math.max(0, (nowMs - ambientStartMs) / 1000);
+          // Smooth gentle fade-in from pure monochrome on initial load
+          const introFade = Math.max(0, Math.min(1, (tSec - 0.35) / 1.5));
 
-          if (bustCoreMesh) {
+          // Raycast strictly against the sculpted bust core so background/UI never spawn paint
+          let hitActive = false;
+          let hitU = 0;
+          let hitV = 0;
+          if (pointerRay && bustCoreMesh) {
+            bustMeshHolder.updateWorldMatrix(true, false);
             raycasterProxy.ray.copy(pointerRay);
             const hits = raycasterProxy.intersectObject(bustCoreMesh, false);
             if (hits.length > 0) {
               _localHit.copy(hits[0].point);
               bustMeshHolder.worldToLocal(_localHit);
-              hitX = _localHit.x;
-              hitY = _localHit.y;
-              hitZ = _localHit.z;
-              hitFound = true;
+              hitU = _localHit.x / Math.max(0.01, bustWorldWidth) + 0.5;
+              hitV = (_localHit.y - bustBaseY) / Math.max(0.01, bustWorldHeight);
+              hitActive = true;
             }
           }
 
-          if (!hitFound) {
-            _invHolderMatrix.copy(bustMeshHolder.matrixWorld).invert();
-            _localRay.copy(pointerRay).applyMatrix4(_invHolderMatrix);
-            if (_localRay.intersectPlane(_frontPlane, _localHit)) {
-              // Generous bounding capsule check around head/shoulders silhouette
-              if (
-                Math.abs(_localHit.x) < 1.95 &&
-                _localHit.y > 0.85 &&
-                _localHit.y < 4.35
-              ) {
-                hitX = _localHit.x;
-                hitY = _localHit.y;
-                hitZ = _localHit.z;
-                hitFound = true;
-              }
+          const cursorBaseRadius = isCompactDevice ? 0.115 : 0.095;
+          const activeStamps = stepCursorBrushTrail(
+            cursorTrail,
+            hitActive,
+            hitU,
+            hitV,
+            tSec,
+            cursorBaseRadius
+          );
+
+          if (introFade > 0 || activeStamps > 0) {
+            if (introFade > 0) {
+              stepAmbientBrushField(ambientField, tSec);
             }
-          }
+            let dirty = false;
 
-          if (hitFound) {
-            hitActive = true;
-            if (hasPrevLocalHit) {
-              const rawSX = (hitX - prevHitX) / clampedDt;
-              const rawSY = (hitY - prevHitY) / clampedDt;
-              smoothSwipeX = THREE.MathUtils.lerp(smoothSwipeX, THREE.MathUtils.clamp(rawSX * 0.35, -1.6, 1.6), 0.35);
-              smoothSwipeY = THREE.MathUtils.lerp(smoothSwipeY, THREE.MathUtils.clamp(rawSY * 0.35, -1.6, 1.6), 0.35);
-            } else {
-              smoothSwipeX = 0;
-              smoothSwipeY = 0;
-            }
-            prevHitX = hitX;
-            prevHitY = hitY;
-            hasPrevLocalHit = true;
-          } else {
-            hasPrevLocalHit = false;
-            smoothSwipeX *= 0.84;
-            smoothSwipeY *= 0.84;
-          }
-        } else {
-          hasPrevLocalHit = false;
-          smoothSwipeX = 0;
-          smoothSwipeY = 0;
-        }
+            for (let k = 0; k < blockCount; k++) {
+              const wu = warpedU[k];
+              const wv = warpedV[k];
+              const gr = pinGrain[k];
 
-        const assembleChanged = Math.abs(eased - lastAssembleRendered) > 0.0005;
-        const shouldSimulate = hitActive || matricesDirty || assembleChanged;
+              const ambientMix =
+                introFade > 0
+                  ? evaluateAmbientBrushMix(ambientField, wu, wv, gr, tSec) * introFade
+                  : 0;
+              const cursorMix =
+                activeStamps > 0
+                  ? evaluateCursorBrushMix(cursorTrail, wu, wv, gr, tSec)
+                  : 0;
 
-        if (shouldSimulate) {
-          const radius = isCompactDevice ? 0.65 : 0.92;
-          const swipeMag = Math.hypot(smoothSwipeX, smoothSwipeY);
-          const scatterScale = (1 - eased) * 1.1;
+              // Natural soft union blend between ambient breathing strokes & user's brush trail
+              const mix =
+                ambientMix > 0 && cursorMix > 0
+                  ? 1 - (1 - ambientMix) * (1 - cursorMix)
+                  : ambientMix + cursorMix;
 
-          let maxDisp = 0;
-          let stillMoving = false;
+              const mr = monoR[k];
+              const mg = monoG[k];
+              const mb = monoB[k];
 
-          for (let k = 0; k < blockCount; k++) {
-            const rx = restX[k];
-            const ry = restY[k];
-            const rz = restZ[k];
-
-            let tx = 0;
-            let ty = 0;
-            let tz = 0;
-            let ttx = 0;
-            let tty = 0;
-
-            if (hitActive) {
-              const res = computePixelCursorForce(
-                rx,
-                ry,
-                rz,
-                hitX,
-                hitY,
-                hitZ,
-                smoothSwipeX,
-                smoothSwipeY,
-                radius
-              );
-              if (res.hit) {
-                tx = res.fx;
-                ty = res.fy;
-                tz = res.fz;
-                ttx = res.tiltX;
-                tty = res.tiltY;
-                if (swipeMag > 0.08) {
-                  velX[k] += smoothSwipeX * res.falloff * clampedDt * PORTRAIT_SPRING_PARAMS.swipeVelocityBoost;
-                  velY[k] += smoothSwipeY * res.falloff * clampedDt * PORTRAIT_SPRING_PARAMS.swipeVelocityBoost;
-                }
+              if (mix > 0.002) {
+                const sheen = Math.sin(mix * Math.PI) * 0.022;
+                const fr = Math.min(1, mr + (origR[k] - mr) * mix + sheen);
+                const fg = Math.min(1, mg + (origG[k] - mg) * mix + sheen * 0.92);
+                const fb = Math.min(1, mb + (origB[k] - mb) * mix + sheen * 0.78);
+                _tmpColor.setRGB(fr, fg, fb, THREE.SRGBColorSpace);
+                voxelMesh.setColorAt(k, _tmpColor);
+                wasColored[k] = 1;
+                dirty = true;
+              } else if (wasColored[k] === 1) {
+                _tmpColor.setRGB(mr, mg, mb, THREE.SRGBColorSpace);
+                voxelMesh.setColorAt(k, _tmpColor);
+                wasColored[k] = 0;
+                dirty = true;
               }
             }
 
-            const sf = pinStiffFactor[k];
-            const df = pinDampFactor[k];
-            const sx = stepSpring(
-              dispX[k],
-              velX[k],
-              tx,
-              PORTRAIT_SPRING_PARAMS.xyStiffness * sf,
-              PORTRAIT_SPRING_PARAMS.xyDamping * df,
-              clampedDt
-            );
-            const sy = stepSpring(
-              dispY[k],
-              velY[k],
-              ty,
-              PORTRAIT_SPRING_PARAMS.xyStiffness * sf,
-              PORTRAIT_SPRING_PARAMS.xyDamping * df,
-              clampedDt
-            );
-            const sz = stepSpring(
-              dispZ[k],
-              velZ[k],
-              tz,
-              PORTRAIT_SPRING_PARAMS.zStiffness * sf,
-              PORTRAIT_SPRING_PARAMS.zDamping * df,
-              clampedDt
-            );
-            const stx = stepSpring(
-              tiltX[k],
-              tiltVelX[k],
-              ttx,
-              PORTRAIT_SPRING_PARAMS.tiltStiffness * sf,
-              PORTRAIT_SPRING_PARAMS.tiltDamping * df,
-              clampedDt
-            );
-            const sty = stepSpring(
-              tiltY[k],
-              tiltVelY[k],
-              tty,
-              PORTRAIT_SPRING_PARAMS.tiltStiffness * sf,
-              PORTRAIT_SPRING_PARAMS.tiltDamping * df,
-              clampedDt
-            );
-
-            dispX[k] = sx.value;
-            velX[k] = sx.velocity;
-            dispY[k] = sy.value;
-            velY[k] = sy.velocity;
-            dispZ[k] = sz.value;
-            velZ[k] = sz.velocity;
-            tiltX[k] = stx.value;
-            tiltVelX[k] = stx.velocity;
-            tiltY[k] = sty.value;
-            tiltVelY[k] = sty.velocity;
-
-            const dMag = Math.abs(sx.value) + Math.abs(sy.value) + Math.abs(sz.value);
-            const vMag = Math.abs(sx.velocity) + Math.abs(sy.velocity) + Math.abs(sz.velocity);
-            if (dMag > maxDisp) maxDisp = dMag;
-            if (dMag > 0.0008 || vMag > 0.0025) stillMoving = true;
-
-            _dummyPos.set(rx + sx.value, ry + sy.value, rz + sz.value + introRandZ[k] * scatterScale);
-            _dummyEuler.set(stx.value, sty.value, 0);
-            _dummyQuat.setFromEuler(_dummyEuler);
-            _dummyScale.setScalar(1);
-            _dummyMatrix.compose(_dummyPos, _dummyQuat, _dummyScale);
-            voxelMesh.setMatrixAt(k, _dummyMatrix);
+            if (dirty && voxelMesh.instanceColor) {
+              voxelMesh.instanceColor.needsUpdate = true;
+            }
           }
-
-          voxelMesh.instanceMatrix.needsUpdate = true;
-          lastAssembleRendered = eased;
-          matricesDirty = stillMoving || assembleChanged;
-          deformedFlag = maxDisp > 0.08;
-        } else {
-          deformedFlag = false;
         }
       }
     },
@@ -1007,7 +904,6 @@ export function createPortraitArtwork(isCompactDevice: boolean): PortraitArtwork
       group.userData.disposed = true;
       blockGeoRef?.dispose();
       coreGeoRef?.dispose();
-      backGeoRef?.dispose();
       disposableTex.forEach((t) => t.dispose());
       disposableGeo.forEach((g) => g.dispose());
       disposableMat.forEach((m) => m.dispose());
