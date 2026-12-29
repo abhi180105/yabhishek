@@ -46,6 +46,7 @@ import { ChapterInformation } from './components/Interface/ChapterInformation';
 import { ChapterTimeline } from './components/Interface/ChapterTimeline';
 import { HalftoneWipe } from './components/Interface/HalftoneWipe';
 import { stepLightboxIndex } from './utils/interestsHelpers';
+import { Analytics } from '@vercel/analytics/react';
 
 gsap.registerPlugin(ScrollTrigger);
 
@@ -764,6 +765,7 @@ export default function App() {
           ENTERING EXHIBITION
         </p>
       </div>
+      <Analytics />
     </main>
   );
 }
